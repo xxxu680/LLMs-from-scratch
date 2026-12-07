@@ -10,3 +10,4 @@ numpy >= 1.26             # dependency of several other libraries like torch and
 llms-from-scratch>=1.0.20,<2.0
 pandas >= 2.2.1            # ch06
 psutil >= 5.9.5            # ch07; already installed automatically as dependency of torch
+pip

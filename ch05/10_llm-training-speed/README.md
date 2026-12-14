@@ -2,23 +2,24 @@
 
 
 
-Note that the book is written for education purposes, meaning the original code is kept purposefully simple. This is to aid readability and ensure compatibility across different hardware, including CPUs and GPUs. However, you might be curious about some more advanced PyTorch and GPU features to make the LLM training more performant.
+Note that the book is written for education purposes, meaning the original code is kept purposefully simple. 请注意，本书的编写目的是教学，因此原始代码被刻意保持得比较简单。This is to aid readability and ensure compatibility across different hardware, including CPUs and GPUs.这样做有助于提高代码的可读性，并确保代码能够在不同硬件环境下运行，包括 CPU 和 GPU。 However, you might be curious about some more advanced PyTorch and GPU features to make the LLM training more performant.不过，你可能会好奇：实际训练大语言模型（LLM）时，是否有一些更高级的 PyTorch 和 GPU 特性能够进一步提升训练性能。
 
-This folder contains three code files that demonstrate performance optimizations for the LLM and the training function introduced in Chapter 5:
+This folder contains three code files that demonstrate performance optimizations for the LLM and the training function introduced in Chapter 5本目录包含三个代码文件，它们展示了如何对第 5 章中实现的 LLM 模型及训练函数进行性能优化：:
 
-1. [`00_orig.py`](00_orig.py): The original Chapter 5 code for CPU and single-GPU training.  
+1. [`00_orig.py`](00_orig.py): The original Chapter 5 code for CPU and single-GPU training.  第 5 章中的原始实现版本，支持 CPU 和单 GPU 训练。
    ➤ Run via: `python 00_orig.py`
 
-2. [`01_opt_single_gpu.py`](01_opt_single_gpu.py): An optimized version for single-GPU training.  
+2. [`01_opt_single_gpu.py`](01_opt_single_gpu.py): An optimized version for single-GPU training.  针对单 GPU 训练的优化版本。
    ➤ Run via: `python 01_opt_single_gpu.py`
 
-3. [`02_opt_multi_gpu_ddp.py`](02_opt_multi_gpu_ddp.py): An optimized version for multi-GPU training using Distributed Data Parallel (DDP).  
+3. [`02_opt_multi_gpu_ddp.py`](02_opt_multi_gpu_ddp.py): An optimized version for multi-GPU training using Distributed Data Parallel (DDP).  使用分布式数据并行（DDP）实现多 GPU 训练的优化版本。
    ➤ Run via: `torchrun --nproc_per_node=4 02_opt_multi_gpu_ddp.py`  
-   (**Note:** To keep the changes minimal compared to `01_opt_single_gpu.py`, this script supports multi-processing only via `torchrun` as shown above. This means multi-GPU support is **not** supported via `python 02_opt_multi_gpu_ddp.py`)
+   (**Note:** To keep the changes minimal compared to `01_opt_single_gpu.py`, this script supports multi-processing only via `torchrun` as shown above. This means multi-GPU support is **not** supported via `python 02_opt_multi_gpu_ddp.py`)（注意： 为了尽量减少与 01_opt_single_gpu.py 相比的改动，该脚本仅支持通过上述 torchrun 方式进行多进程启动。因此，不能通过 python 02_opt_multi_gpu_ddp.py 的方式使用多 GPU 训练。）
 
 **Note that these modifications take the training speed from 12,525 tokens per second (single A100) to 142,156 tokens per second (single A100) and 419,259 tokens per second (4x A100s).**
+请注意，这些优化将训练速度从单张 A100 GPU 上的 12,525 tokens/s 提升到了 142,156 tokens/s；在 4 张 A100 GPU 上则可达到 419,259 tokens/s。
 
-I plan to expand on the differences in a more detailed write-up sometime in the future. For now, the easiest way to see what improvements have been added to the code is to open the files in Visual Studio Code and look at the differences via the "Compare Selected" feature.
+I plan to expand on the differences in a more detailed write-up sometime in the future. 我计划未来专门撰写一篇更详细的文章来介绍这些优化之间的差异。For now, the easiest way to see what improvements have been added to the code is to open the files in Visual Studio Code and look at the differences via the "Compare Selected" feature.目前，了解这些代码改动最简单的方法是在 Visual Studio Code 中打开这些文件，并使用 “Compare Selected（比较所选内容）” 功能查看它们之间的差异。
 
 ![VS compare](https://sebastianraschka.com/images/LLMs-from-scratch-images/bonus/llm-training-speed/vs-code-compare.png)
 

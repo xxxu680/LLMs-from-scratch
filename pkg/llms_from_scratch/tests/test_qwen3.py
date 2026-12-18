@@ -327,7 +327,7 @@ def test_rope(context_len):
 @pytest.fixture(scope="session")
 def qwen3_weights_path(tmp_path_factory):
     """Creates and saves a deterministic model for testing."""
-    path = tmp_path_factory.mktemp("models") / "qwen3_test_weights.pt"
+    path = tmp_path_factory.mktemp("nn") / "qwen3_test_weights.pt"
 
     if not path.exists():
         torch.manual_seed(123)
@@ -353,7 +353,7 @@ def test_model_variants(ModelClass, qwen3_weights_path, generate_fn):
         add_thinking=False
     )
 
-    prompt = "Give me a short introduction to large language models."
+    prompt = "Give me a short introduction to large language nn."
     input_token_ids = tokenizer.encode(prompt)
     input_token_ids = torch.tensor([input_token_ids])
 
@@ -414,7 +414,7 @@ def test_model_KV_noKV():
         add_thinking=False
     )
 
-    prompt = "Give me a short introduction to large language models."
+    prompt = "Give me a short introduction to large language nn."
     input_token_ids = tokenizer.encode(prompt)
     input_token_ids = torch.tensor([input_token_ids])
 
@@ -465,7 +465,7 @@ def test_model_batched_KV():
 
     # Batch size 1
 
-    prompt = "Give me a short introduction to large language models."
+    prompt = "Give me a short introduction to large language nn."
     input_token_ids = tokenizer.encode(prompt)
     input_token_ids = torch.tensor([input_token_ids])
 
@@ -493,8 +493,8 @@ def test_model_batched_KV():
     # Batch size 2
 
     prompts = [
-        "Give me a short introduction to large language models.",
-        "Give me a short introduction to large language models."
+        "Give me a short introduction to large language nn.",
+        "Give me a short introduction to large language nn."
     ]
     tokenized_prompts = [tokenizer.encode(p) for p in prompts]
     max_len = max(len(t) for t in tokenized_prompts)
@@ -578,7 +578,7 @@ def test_all_special_tokens_roundtrip(repo_id, tok_file):
     assert hf_tok.decode([hf_tok.eos_token_id], skip_special_tokens=False) == expected_eos
     assert hf_tok.decode([hf_tok.pad_token_id], skip_special_tokens=False) == expected_pad
 
-    # Thinking tokens only on chat models
+    # Thinking tokens only on chat nn
     if not is_base:
         assert qt._tok.token_to_id("<think>") == 151667
         assert qt._tok.token_to_id("</think>") == 151668
@@ -593,7 +593,7 @@ def test_all_special_tokens_roundtrip(repo_id, tok_file):
 def test_chat_wrap_and_equivalence(add_gen, add_think):
     from transformers import AutoTokenizer
 
-    prompt = "Give me a short introduction to large language models."
+    prompt = "Give me a short introduction to large language nn."
     messages = [{"role": "user", "content": prompt}]
 
     for repo_id, tok_file in [
@@ -684,7 +684,7 @@ def test_multiturn_equivalence(repo_id, tok_file, add_gen, add_think):
 def test_tokenizer_equivalence():
     from transformers import AutoTokenizer
 
-    prompt = "Give me a short introduction to large language models."
+    prompt = "Give me a short introduction to large language nn."
     messages = [
         {"role": "user", "content": prompt},
     ]

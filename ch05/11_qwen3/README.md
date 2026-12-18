@@ -173,7 +173,7 @@ weights_dict = download_from_huggingface_from_snapshots(
     local_dir=local_dir
 )
 load_weights_into_qwen(model, QWEN3_CONFIG, weights_dict)
-model.to(device)  # only required for the MoE models
+model.to(device)  # only required for the MoE nn
 del weights_dict  # delete weight dictionary to free up disk space
 ```
 
@@ -210,7 +210,7 @@ tokenizer = Qwen3Tokenizer(
 Lastly, we can generate text via the following code:
 
 ```python
-prompt = "Give me a short introduction to large language models."
+prompt = "Give me a short introduction to large language nn."
 input_token_ids = tokenizer.encode(prompt)
 ```
 
@@ -381,7 +381,7 @@ from llms_from_scratch.qwen3 import Qwen3Model, QWEN_CONFIG_06_B
 prompts = [
     "Give me a short introduction to neural networks.",
     "Give me a short introduction to machine learning.",
-    "Give me a short introduction to deep learning models.",
+    "Give me a short introduction to deep learning nn.",
     "Give me a short introduction to natural language processing.",
     "Give me a short introduction to generative AI systems.",
     "Give me a short introduction to transformer architectures.",

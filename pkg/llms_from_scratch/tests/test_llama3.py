@@ -182,7 +182,7 @@ def test_grouped_query_attention_equivalence():
     attn1 = GroupedQueryAttention(d_in, d_out, num_heads, num_kv_groups)
     attn2 = GroupedQueryAttentionFast(d_in, d_out, num_heads, num_kv_groups)
 
-    # Copy weights to make both models identical
+    # Copy weights to make both nn identical
     attn2.load_state_dict(attn1.state_dict())
 
     # Run both
@@ -198,7 +198,7 @@ def test_grouped_query_attention_equivalence():
 @pytest.fixture(scope="session")
 def llama3_weights_path(tmp_path_factory):
     """Creates and saves a deterministic Llama3 model for testing."""
-    path = tmp_path_factory.mktemp("models") / "llama3_test_weights.pt"
+    path = tmp_path_factory.mktemp("nn") / "llama3_test_weights.pt"
 
     if not path.exists():
         torch.manual_seed(123)

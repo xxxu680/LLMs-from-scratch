@@ -74,9 +74,18 @@ class MultiHeadAttention(nn.Module):
 
         ####################################################
         # NEW
+        # 获取 Query 和 Key 的 token 数量
+        # -2 表示倒数第二个维度，也就是 token 数量
         num_tokens_Q = queries.shape[-2]
         num_tokens_K = keys.shape[-2]
         if use_cache:
+            # 使用 KV Cache 时：
+            # Q 只包含当前新输入的 token
+            # K 包含历史缓存的 token + 当前新 token
+
+            # 从完整的因果掩码中，截取当前 Query 对应的行
+            # 行：从当前处理位置开始，取 num_tokens_Q 行，因为key是追加的，所以从当前位置开始取
+            # 列：取前 num_tokens_K 列 而q需要全部所以是直接到num_tokens_Q
             mask_bool = self.mask.bool()[
                 self.ptr_current_pos:self.ptr_current_pos + num_tokens_Q, :num_tokens_K
             ]
@@ -86,6 +95,32 @@ class MultiHeadAttention(nn.Module):
         else:
             mask_bool = self.mask.bool()[:num_tokens_Q, :num_tokens_K]
 
+        # mask bool的形状始终和attn_score=q@k.T形状一样为(num_tokens_Q,num_tokens_K)
+        # 而kvcache用到的参数为：
+        # Q：只计算当前新输入 token 的 Query，数量等于num_tokens_Q。
+        # K：使用历史缓存的 K + 当前新 token 的 K。
+        # V：使用历史缓存的 V + 当前新 token 的 V。
+        # 具体操作见:self.cache_k = torch.cat([self.cache_k, keys_new], dim=1)
+        #           self.cache_v = torch.cat([self.cache_v, values_new], dim=1)
+        '''
+        假设 已经缓存了前 3 个 Token，现在一次输入第 4、5 个 Token。
+        矩阵切片过程：
+            K1 K2 K3 K4 K5 K6
+          ┌                 ┐
+Q1        │ 0  1  1  1  1  1 │
+Q2        │ 0  0  1  1  1  1 │
+Q3        │ 0  0  0  1  1  1 │
+Q4  ←     │ 0  0  0  0  1  1 │
+Q5  ←     │ 0  0  0  0  0  1 │
+Q6        │ 0  0  0  0  0  0 │
+          └                 ┘
+          取第 4、5 行，以及前 5 列：
+          mask_bool = 
+          [0, 0, 0, 0, 1],
+          [0, 0, 0, 0, 0]
+          Q4 可以关注 K1～K4，不能关注 K5。
+          Q5 可以关注 K1～K5。
+        '''
         # Use the mask to fill attention scores
         attn_scores.masked_fill_(mask_bool, -torch.inf)
 

@@ -8,7 +8,7 @@ Script for pretraining a small GPT-2 124M parameter model
 on books from Project Gutenberg.
 
 Before running this script, make sure you downloaded and
-processed the dataset as described in the README.md.
+processed the dataset as described in the README_swa.md.
 """
 
 import argparse

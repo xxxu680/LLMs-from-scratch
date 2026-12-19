@@ -13,10 +13,12 @@ import tiktoken
 import torch
 import torch.nn as nn
 
-
+'''
 #####################################
-# Chapter 3
+# Chapter 3 SWA
+限制注意力和kvcache的长度为window size
 #####################################
+'''
 class MultiHeadAttentionWithSWA(nn.Module):
     def __init__(self, d_in, d_out, dropout, num_heads, qkv_bias=False, sliding_window_size=None):
         super().__init__()
@@ -78,6 +80,7 @@ class MultiHeadAttentionWithSWA(nn.Module):
                 self.cache_v = combined_v[:, -cache_keep:, :, :]
             else:
                 self.cache_k, self.cache_v = combined_k, combined_v
+            # 不仅限制当前注意力距离，还限制kvcache的长度
 
             dropped = combined_k.size(1) - keys.size(1)
             k_start_pos_abs = (self.ptr_current_pos - old_len) + dropped

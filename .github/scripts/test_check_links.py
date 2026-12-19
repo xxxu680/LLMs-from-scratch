@@ -15,7 +15,7 @@ class LinkExtractionTests(unittest.TestCase):
 
     def test_markdown_links_and_images_are_collected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "README.md"
+            path = Path(directory) / "README_swa.md"
             path.write_text(
                 "[local](guide.md) ![cover](https://example.com/cover.png) "
                 "[mail](mailto:test@example.com) [section](#section)",
@@ -66,7 +66,7 @@ class LinkValidationTests(unittest.TestCase):
 
     def test_local_link_accepts_query_and_fragment(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            source = Path(directory) / "README.md"
+            source = Path(directory) / "README_swa.md"
             target = Path(directory) / "guide.md"
             source.touch()
             target.touch()
@@ -76,7 +76,7 @@ class LinkValidationTests(unittest.TestCase):
         self.assertIsNone(error)
 
     def test_missing_local_link_reports_resolved_path(self) -> None:
-        source = Path("docs/README.md")
+        source = Path("docs/README_swa.md")
 
         error = local_link_error(source, "missing.md")
 

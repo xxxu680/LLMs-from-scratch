@@ -13,10 +13,33 @@ import tiktoken
 import torch
 import torch.nn as nn
 
-
+'''
 #####################################
 # NEW: GQA instead of MHA
 #####################################
+总结来说，GQA 的核心思想是：
+通过让多个查询头（Query Heads）共享键和值，减少键头（Key Heads）和值头（Value Heads）的数量。
+这样做具有两个主要优势：
+1.减少模型参数量。
+2.降低推理过程中键和值张量的内存带宽需求。
+第二点主要是因为 KV Cache（键值缓存）需要存储和读取的键和值数量减少了。
+GQA介于MHA（多头注意力）和MQA（查询注意力——所有注意力头都共享同一个键值组）之间
+kvcache显存计算公式：
+bytes ≈ batch_size × seqlen × (embed_dim / n_heads) × n_layers × 2 (K,V) × bytes_per_elem × n_kv_heads
+其中：
+batch_size：批次大小。
+seqlen：序列长度。
+embed_dim：模型的嵌入维度。
+n_heads：查询注意力头的数量。
+n_layers：Transformer 层数。
+2：表示需要同时存储键（K）和值（V）。
+bytes_per_elem：每个元素占用的字节数。
+n_kv_heads：键值注意力头的数量。
+
+GQA 也被应用于 Llama 3、Gemma 3 和 Qwen3 的补充材料中。
+'''
+
+
 class GroupedQueryAttention(nn.Module):
     def __init__(
             self, d_in, d_out, dropout, num_heads, num_kv_groups, dtype=None, qkv_bias=False
@@ -47,15 +70,16 @@ class GroupedQueryAttention(nn.Module):
 
         # Apply projections
         queries = self.W_query(x)  # (b, num_tokens, num_heads * head_dim)
-        keys = self.W_key(x)       # (b, num_tokens, num_kv_groups * head_dim)
-        values = self.W_value(x)   # (b, num_tokens, num_kv_groups * head_dim)
+        # 实际上就是成倍减少d_out,因为self.group_size = num_heads // num_kv_groups
+        keys = self.W_key(x)  # (b, num_tokens, num_kv_groups * head_dim)
+        values = self.W_value(x)  # (b, num_tokens, num_kv_groups * head_dim)
 
         # Reshape
         queries = queries.view(b, num_tokens, self.num_heads, self.head_dim).transpose(1, 2)
         keys_new = keys.view(b, num_tokens, self.num_kv_groups, self.head_dim).transpose(1, 2)
         values_new = values.view(b, num_tokens, self.num_kv_groups, self.head_dim).transpose(1, 2)
 
-        if use_cache:
+        if use_cache:  # 使用kvcache
             if self.cache_k is None:
                 self.cache_k, self.cache_v = keys_new, values_new
             else:
@@ -69,7 +93,8 @@ class GroupedQueryAttention(nn.Module):
                 self.ptr_current_pos = 0
 
         # Expand keys and values to match the number of heads
-        # Shape: (b, num_heads, num_tokens, head_dim)
+        #  Shape: (b, num_kv_groups, num_tokens, head_dim)
+        # ->Shape: (b, num_heads, num_tokens, head_dim)
         keys = keys_base.repeat_interleave(self.group_size, dim=1)  # Shape: (b, num_heads, num_tokens, head_dim)
         values = values_base.repeat_interleave(self.group_size, dim=1)  # Shape: (b, num_heads, num_tokens, head_dim)
         # For example, before repeat_interleave along dim=1 (query groups):
@@ -105,7 +130,7 @@ class GroupedQueryAttention(nn.Module):
         # Use the mask to fill attention scores
         attn_scores = attn_scores.masked_fill(mask, -torch.inf)
 
-        attn_weights = torch.softmax(attn_scores / keys.shape[-1]**0.5, dim=-1)
+        attn_weights = torch.softmax(attn_scores / keys.shape[-1] ** 0.5, dim=-1)
         assert keys.shape[-1] == self.head_dim
         attn_weights = self.dropout(attn_weights)
 
@@ -300,7 +325,8 @@ def generate_text_simple_cached(model, idx, max_new_tokens,
 
 
 def main():
-    parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter, description="Run GPT with grouped-query attention.")
+    parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+                                     description="Run GPT with grouped-query attention.")
     parser.add_argument("--emb_dim", type=int, default=768, help="Model embedding dimension.")
     parser.add_argument("--n_heads", type=int, default=12, help="Number of attention heads.")
     parser.add_argument("--n_layers", type=int, default=12, help="Number of transformer blocks.")
@@ -314,13 +340,13 @@ def main():
     encoded = tokenizer.encode(start_context)
 
     GPT_CONFIG_124M = {
-        "vocab_size": 50257,        # Vocabulary size
+        "vocab_size": 50257,  # Vocabulary size
         "context_length": args.max_new_tokens + len(encoded),
-        "emb_dim": args.emb_dim,    # Embedding dimension
-        "n_heads": args.n_heads,    # Number of attention heads
+        "emb_dim": args.emb_dim,  # Embedding dimension
+        "n_heads": args.n_heads,  # Number of attention heads
         "n_layers": args.n_layers,  # Number of layers
-        "drop_rate": 0.0,           # Dropout rate
-        "qkv_bias": False,          # Query-Key-Value bias
+        "drop_rate": 0.0,  # Dropout rate
+        "qkv_bias": False,  # Query-Key-Value bias
         "n_kv_groups": args.n_kv_groups
     }
     torch.manual_seed(123)
@@ -330,7 +356,7 @@ def main():
     model.eval()  # disable dropout
 
     encoded_tensor = torch.tensor(encoded, device=device).unsqueeze(0)
-    print(f"\n{50*'='}\n{22*' '}IN\n{50*'='}")
+    print(f"\n{50 * '='}\n{22 * ' '}IN\n{50 * '='}")
     print("\nInput text:", start_context)
     print("Encoded input text:", encoded)
     print("encoded_tensor.shape:", encoded_tensor.shape)
@@ -351,14 +377,14 @@ def main():
 
     decoded_text = tokenizer.decode(token_ids.squeeze(0).tolist())
 
-    print(f"\n\n{50*'='}\n{22*' '}OUT\n{50*'='}")
+    print(f"\n\n{50 * '='}\n{22 * ' '}OUT\n{50 * '='}")
     print("\nOutput:", token_ids)
     print("Output length:", len(token_ids[0]))
     print("Output text:", decoded_text)
 
     print(f"\nTime: {total_time:.2f} sec")
     new_tokens = token_ids.shape[1] - encoded_tensor.shape[1]
-    print(f"{int(new_tokens/total_time)} tokens/sec")
+    print(f"{int(new_tokens / total_time)} tokens/sec")
     if torch.cuda.is_available():
         max_mem_bytes = torch.cuda.max_memory_allocated()
         max_mem_gb = max_mem_bytes / (1024 ** 3)

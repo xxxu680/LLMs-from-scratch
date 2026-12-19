@@ -76,6 +76,7 @@ class MultiHeadLatentAttention(nn.Module):
         else:
             latent_total = latent_new
 
+        # 实现上只是是存储kvcache上进行降维保存，然后计算时又升维度，重新参数化了
         # 3) Up-project latent to per-head keys/values (then split into heads)
         keys_all = self.W_UK(latent_total)   # (b, T_k_total, d_out)
         values_all = self.W_UV(latent_total)   # (b, T_k_total, d_out)

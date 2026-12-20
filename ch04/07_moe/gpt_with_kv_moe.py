@@ -98,7 +98,7 @@ class MultiHeadAttention(nn.Module):
         # Use the mask to fill attention scores
         attn_scores.masked_fill_(mask_bool, -torch.inf)
 
-        attn_weights = torch.softmax(attn_scores / keys.shape[-1]**0.5, dim=-1)
+        attn_weights = torch.softmax(attn_scores / keys.shape[-1] ** 0.5, dim=-1)
         attn_weights = self.dropout(attn_weights)
 
         # Shape: (b, num_tokens, num_heads, head_dim)
@@ -157,74 +157,279 @@ class FeedForward(nn.Module):
 
 
 class MoEFeedForward(nn.Module):
+    """
+    MoE（Mixture of Experts）前馈神经网络。
+    核心思想：
+    1. 使用 Gate（门控网络）为每个 Token 选择 Top-K 个专家。
+    2. 每个专家独立处理分配给自己的 Token。
+    3. 根据 Gate 计算的权重，对多个专家的输出进行加权求和。
+    输入形状：
+        (batch_size, seq_len, emb_dim)
+    输出形状：
+        (batch_size, seq_len, emb_dim)
+    """
+
     def __init__(self, cfg):
         super().__init__()
+        # 每个 Token 需要激活的专家数量（Top-K）
         self.num_experts_per_tok = cfg["num_experts_per_tok"]
+        # MoE 中专家的总数量
         self.num_experts = cfg["num_experts"]
+        # Token 的嵌入维度
         self.emb_dim = cfg["emb_dim"]
-
-        self.gate = nn.Linear(cfg["emb_dim"], cfg["num_experts"], bias=False)
+        # ==================== 门控网络 ====================
+        # Gate：计算每个 Token 对所有专家的打分
+        # 输入：
+        #   (batch, seq_len, emb_dim)
+        # 输出：
+        #   (batch, seq_len, num_experts)
+        # 每个 Token 都会得到 num_experts 个专家分数
+        self.gate = nn.Linear(
+            cfg["emb_dim"],
+            cfg["num_experts"],
+            bias=False
+        )
+        # ==================== 专家网络 ====================
+        # 每个专家使用 SwiGLU 结构：
+        # hidden = SiLU(fc1(x)) * fc2(x)
+        # output = fc3(hidden)
+        # fc1：将输入从 emb_dim 映射到 hidden_dim
+        # 用于 SwiGLU 的激活分支
         self.fc1 = nn.ModuleList(
             [
-                nn.Linear(cfg["emb_dim"], cfg["hidden_dim"], bias=False)
+                nn.Linear(
+                    cfg["emb_dim"],
+                    cfg["hidden_dim"],
+                    bias=False
+                )
                 for _ in range(self.num_experts)
             ]
         )
+        # fc2：将输入从 emb_dim 映射到 hidden_dim
+        # 用于 SwiGLU 的门控分支
         self.fc2 = nn.ModuleList(
             [
-                nn.Linear(cfg["emb_dim"], cfg["hidden_dim"], bias=False)
+                nn.Linear(
+                    cfg["emb_dim"],
+                    cfg["hidden_dim"],
+                    bias=False
+                )
                 for _ in range(self.num_experts)
             ]
         )
+        # fc3：将隐藏状态从 hidden_dim 映射回 emb_dim
         self.fc3 = nn.ModuleList(
             [
-                nn.Linear(cfg["hidden_dim"], cfg["emb_dim"], bias=False)
+                nn.Linear(
+                    cfg["hidden_dim"],
+                    cfg["emb_dim"],
+                    bias=False
+                )
                 for _ in range(self.num_experts)
             ]
         )
 
     def forward(self, x):
         # x: (batch, seq_len, emb_dim)
-        scores = self.gate(x)  # (b, seq_len, num_experts)
-        topk_scores, topk_indices = torch.topk(scores, self.num_experts_per_tok, dim=-1)
-        topk_probs = torch.softmax(topk_scores, dim=-1)
-
+        # ==================== 1. 计算专家分数 ====================
+        # 使用 Gate 为每个 Token 计算所有专家的分数
+        # scores:
+        # (batch, seq_len, num_experts)
+        scores = self.gate(x)
+        # ==================== 2. 选择 Top-K 专家 ====================
+        # 对每个 Token，选择分数最高的 K 个专家
+        # topk_scores:
+        # (batch, seq_len, K)
+        # topk_indices:
+        # (batch, seq_len, K)
+        # topk_indices 保存选中的专家编号
+        topk_scores, topk_indices = torch.topk(
+            scores,
+            self.num_experts_per_tok,
+            dim=-1
+        )
+        # 对选中的 K 个专家分数进行 Softmax
+        # 使每个 Token 对应的 K 个专家权重之和为 1
+        # topk_probs:
+        # (batch, seq_len, K)
+        topk_probs = torch.softmax(
+            topk_scores,
+            dim=-1
+        )
+        # ==================== 3. 展平 Token ====================
+        # 获取 batch_size 和 seq_len
         batch, seq_len, _ = x.shape
-        x_flat = x.reshape(batch * seq_len, -1)
-        out_flat = torch.zeros(batch * seq_len, self.emb_dim, device=x.device, dtype=x.dtype)
+        # 将 batch 和 seq_len 两个维度合并
+        # 原始：
+        # (batch, seq_len, emb_dim)
+        # 展平：
+        # (batch * seq_len, emb_dim)
+        # 这样可以将所有 Token 统一处理
+        x_flat = x.reshape(
+            batch * seq_len,
+            -1
+        )
+        # 创建输出张量，初始化为 0
+        # out_flat:
+        # (batch * seq_len, emb_dim)
+        # 后续通过 index_add_ 累加不同专家的输出
+        out_flat = torch.zeros(
+            batch * seq_len,
+            self.emb_dim,
+            device=x.device,
+            dtype=x.dtype
+        )
+        # 展平专家索引
+        # (batch, seq_len, K)
+        # ->
+        # (batch * seq_len, K)
+        topk_indices_flat = topk_indices.reshape(
+            -1,
+            self.num_experts_per_tok
+        )
+        # 展平专家权重
+        # (batch, seq_len, K)
+        # ->
+        # (batch * seq_len, K)
+        topk_probs_flat = topk_probs.reshape(
+            -1,
+            self.num_experts_per_tok
+        )
+        # ==================== 4. 找到被激活的专家 ====================
+        # 获取当前 Batch 中实际被选中的专家编号
+        # 例如：
+        # topk_indices_flat =
+        # [
+        #     [1, 3],
+        #     [0, 1],
+        #     [3, 2]
+        # ]
+        # unique_experts = [0, 1, 2, 3]
+        # 没有被选中的专家不参与计算
 
-        topk_indices_flat = topk_indices.reshape(-1, self.num_experts_per_tok)
-        topk_probs_flat = topk_probs.reshape(-1, self.num_experts_per_tok)
-
-        unique_experts = torch.unique(topk_indices_flat)
-
+        # 找出当前 Batch 中所有 Token 选择过的专家编号，去除重复值，并按升序排列。
+        unique_experts = torch.unique(
+            topk_indices_flat
+        )
+        # ==================== 5. 按专家处理 Token ====================
+        # 遍历当前 Batch 中所有被激活的专家
         for expert_id_tensor in unique_experts:
+            # 将 Tensor 类型的专家编号转换成 Python int
             expert_id = int(expert_id_tensor.item())
-
-            mask = topk_indices_flat == expert_id
+            # 找出哪些 Token 选择了当前专家
+            # mask:
+            # (batch * seq_len, K)
+            # True 表示对应位置选择了当前专家
+            mask = topk_indices_flat == expert_id  # 逐元素判断是否有等于expert_id的
+            # 如果没有 Token 选择该专家，则跳过
             if not mask.any():
                 continue
+            # 判断每个 Token 是否选择了当前专家
+            # mask.any(dim=-1):
+            # (batch * seq_len,)
+            # 只要某个 Token 的 K 个专家中包含当前专家，
+            # 对应位置就是 True
 
+            # 判断每个 Token 是否选择了当前专家。只要该 Token 的 Top-K 专家中有一个匹配，就返回 True。
             token_mask = mask.any(dim=-1)
-            selected_idx = token_mask.nonzero(as_tuple=False).squeeze(-1)
+            # 获取选择当前专家的 Token 索引
+            # selected_idx:
+            # (num_selected_tokens,)
+            selected_idx = token_mask.nonzero(as_tuple=False).squeeze(-1)  # 非0——一次性选择出所有选择了此专家的所有token
+            # 如果没有 Token，则跳过
             if selected_idx.numel() == 0:
                 continue
-
+            # ==================== 6. 提取专家输入 ====================
+            # 根据 Token 索引，从 x_flat 中提取输入
+            # expert_input:
+            # (num_selected_tokens, emb_dim)
             expert_input = x_flat.index_select(0, selected_idx)
-            hidden = torch.nn.functional.silu(self.fc1[expert_id](expert_input)) * self.fc2[
-                expert_id
-            ](expert_input)
+            # ==================== 7. SwiGLU 前馈计算 ====================
+            # 当前专家的第一个线性变换
+            # (num_selected_tokens, emb_dim)
+            # ->
+            # (num_selected_tokens, hidden_dim)
+            # fc1总共有num expert个线形层，所以可以用索引选择对应的专家层
+            gate_output = self.fc1[expert_id](expert_input)
+            # 对第一个分支使用 SiLU 激活函数
+            gate_output = torch.nn.functional.silu(
+                gate_output
+            )
+            # 当前专家的第二个线性变换
+            # (num_selected_tokens, emb_dim)
+            # ->
+            # (num_selected_tokens, hidden_dim)
+            up_output = self.fc2[expert_id](expert_input)
+            # SwiGLU：两个分支逐元素相乘
+            # hidden:
+            # (num_selected_tokens, hidden_dim)
+            hidden = gate_output * up_output
+            # 通过第三个线性层映射回 emb_dim
+            # expert_out:
+            # (num_selected_tokens, emb_dim)
             expert_out = self.fc3[expert_id](hidden)
-
+            # ==================== 8. 获取当前专家权重 ====================
+            # 取出当前专家对应 Token 的 Top-K 匹配情况
+            # mask_selected:
+            # (num_selected_tokens, K)
             mask_selected = mask[selected_idx]
-            slot_indices = mask_selected.int().argmax(dim=-1, keepdim=True)
+            # 找到当前专家在 Top-K 中的位置
+            # 例如：
+            # mask_selected =
+            # [
+            #     [False, True],
+            #     [True, False]
+            # ]
+            # slot_indices =
+            # [
+            #     [1],
+            #     [0]
+            # ]
+            # slot_indices:
+            # (num_selected_tokens, 1)
+            slot_indices = mask_selected.int().argmax(
+                dim=-1,
+                keepdim=True
+            )
+            # 从 Top-K 权重中提取当前专家对应的权重
+            # selected_probs:
+            # (num_selected_tokens,)
             selected_probs = torch.gather(
-                topk_probs_flat.index_select(0, selected_idx), dim=-1, index=slot_indices
+                topk_probs_flat.index_select(
+                    0,
+                    selected_idx
+                ),
+                dim=-1,
+                index=slot_indices
             ).squeeze(-1)
-
-            out_flat.index_add_(0, selected_idx, expert_out * selected_probs.unsqueeze(-1))
-
-        return out_flat.reshape(batch, seq_len, self.emb_dim)
+            # ==================== 9. 加权累加专家输出 ====================
+            # 将当前专家输出乘以对应的路由权重
+            # selected_probs.unsqueeze(-1):
+            # expert_out:
+            # (num_selected_tokens, emb_dim)
+            # weighted_output:
+            # (num_selected_tokens, emb_dim)
+            weighted_output = (
+                    expert_out * selected_probs.unsqueeze(-1)
+            )
+            # 将加权后的专家输出累加到对应 Token
+            # 如果某个 Token 选择了多个专家，
+            # 那么这些专家的输出会被加权求和
+            out_flat.index_add_(
+                0,
+                selected_idx,
+                weighted_output
+            )
+        # ==================== 10. 恢复输出形状 ====================
+        # 将展平的 Token 恢复成原始 Batch 结构
+        # (batch * seq_len, emb_dim)
+        # ->
+        # (batch, seq_len, emb_dim)
+        return out_flat.reshape(
+            batch,
+            seq_len,
+            self.emb_dim
+        )
 
 
 class TransformerBlock(nn.Module):
@@ -380,7 +585,7 @@ def generate_text_simple_cached(model, idx, max_new_tokens,
                 cur_len += 1
                 # c) feed model only the new token
                 if step + 1 < max_new_tokens:  # Skips the forward pass after the last token is generated
-                    logits = model(generated[:, cur_len - 1 : cur_len], use_cache=True)
+                    logits = model(generated[:, cur_len - 1: cur_len], use_cache=True)
 
                 if use_cuda:
                     torch.cuda.synchronize()
@@ -407,6 +612,7 @@ def generate_text_simple_cached(model, idx, max_new_tokens,
 
         def to_mb(bytes_val):
             return bytes_val / (1024 ** 2)
+
         print(f"Avg MoE FF mem delta/call: {to_mb(avg_ffn_mem):.2f} MB (max {to_mb(max_ffn_mem):.2f} MB)")
 
     return generated[:, :cur_len]
@@ -415,7 +621,7 @@ def generate_text_simple_cached(model, idx, max_new_tokens,
 def main():
     parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--emb_dim", type=int, default=768, help="Model embedding dimension.")
-    parser.add_argument("--hidden_dim", type=int, default=768*4, help="Intermediate FFN or MoE size.")
+    parser.add_argument("--hidden_dim", type=int, default=768 * 4, help="Intermediate FFN or MoE size.")
     parser.add_argument("--n_heads", type=int, default=12, help="Number of attention heads.")
     parser.add_argument("--n_layers", type=int, default=12, help="Number of transformer blocks.")
     parser.add_argument("--max_new_tokens", type=int, default=200, help="Number of tokens to generate.")
@@ -445,14 +651,14 @@ def main():
     encoded = tokenizer.encode(start_context)
 
     GPT_CONFIG_124M = {
-        "vocab_size": 50257,            # Vocabulary size
+        "vocab_size": 50257,  # Vocabulary size
         "context_length": args.max_new_tokens + len(encoded),
-        "emb_dim": args.emb_dim,        # Embedding dimension
+        "emb_dim": args.emb_dim,  # Embedding dimension
         "hidden_dim": args.hidden_dim,  # Intermediate size
-        "n_heads": args.n_heads,        # Number of attention heads
-        "n_layers": args.n_layers,      # Number of layers
-        "drop_rate": 0.0,               # Dropout rate
-        "qkv_bias": False,              # Query-Key-Value bias
+        "n_heads": args.n_heads,  # Number of attention heads
+        "n_layers": args.n_layers,  # Number of layers
+        "drop_rate": 0.0,  # Dropout rate
+        "qkv_bias": False,  # Query-Key-Value bias
         "num_experts": args.num_experts,
         "num_experts_per_tok": args.num_experts_per_tok if args.num_experts > 0 else 0,
     }
@@ -463,7 +669,7 @@ def main():
     model.eval()  # disable dropout
 
     encoded_tensor = torch.tensor(encoded, device=device).unsqueeze(0)
-    print(f"\n{50*'='}\n{22*' '}IN\n{50*'='}")
+    print(f"\n{50 * '='}\n{22 * ' '}IN\n{50 * '='}")
     print("\nInput text:", start_context)
     print("Encoded input text:", encoded)
     print("encoded_tensor.shape:", encoded_tensor.shape)
@@ -485,14 +691,14 @@ def main():
 
     decoded_text = tokenizer.decode(token_ids.squeeze(0).tolist())
 
-    print(f"\n\n{50*'='}\n{22*' '}OUT\n{50*'='}")
+    print(f"\n\n{50 * '='}\n{22 * ' '}OUT\n{50 * '='}")
     print("\nOutput:", token_ids)
     print("Output length:", len(token_ids[0]))
     print("Output text:", decoded_text)
 
     print(f"\nTime: {total_time:.2f} sec")
     new_tokens = token_ids.shape[1] - encoded_tensor.shape[1]
-    print(f"{int(new_tokens/total_time)} tokens/sec")
+    print(f"{int(new_tokens / total_time)} tokens/sec")
     if torch.cuda.is_available():
         max_mem_bytes = torch.cuda.max_memory_allocated()
         max_mem_gb = max_mem_bytes / (1024 ** 3)

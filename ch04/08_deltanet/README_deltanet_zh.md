@@ -39,7 +39,7 @@ Kimi Linear 中的 MLA 没有使用额外的门控机制。这是作者有意做
 它本质上是在普通完整注意力机制的基础上增加一个 Sigmoid 门控。
 
 下面的代码基于标准 Multi-Head Attention，并增加了一个门控分支。
-
+![img.png](img.png)
 ```python
 import torch
 from torch import nn
@@ -261,7 +261,7 @@ exp(gk) = alpha_t
 - `alpha`：经过指数变换后的实际衰减系数。
 
 ### 4.1 完整代码
-
+![img_1.png](img_1.png)
 ```python
 import torch
 from torch import nn
@@ -414,6 +414,8 @@ class GatedDeltaNet(nn.Module):
         out = self.out_proj(context)
         return out
 ```
+
+
 
 需要说明的是，上述代码为了突出递归更新过程，省略了卷积混合模块，因此不是 Qwen3-Next 或 Kimi Linear 的完整生产级实现。
 

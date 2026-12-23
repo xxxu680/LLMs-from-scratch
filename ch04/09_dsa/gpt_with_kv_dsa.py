@@ -37,20 +37,17 @@ import torch.nn as nn
 
 
 class LightningIndexer(nn.Module):
-    """Lightweight module that scores every past token for each incoming query.
+    """
+    DSA 闪电索引器：计算每个 Query 对所有候选 Token 的重要性评分，选择 Top-K。
 
-    For each query token t and each candidate past token s, the score is a
-    gated sum of per-head dot products:
-        I_{t,s} = sum_j [ (w_{t,j} / sqrt(H_I)) * ReLU((q_{t,j} · k_s) / sqrt(d_I)) ]
+    评分公式：
+        I[t,s] = Σ_j (w[t,j] / √H_I) * ReLU(q[t,j] · k[s] / √D_I)
 
-    where w_{t,j} is a learned per-head scalar weight derived from the input,
-    H_I is the number of index heads, d_I is the index head dimension, and j
-    indexes over the index heads.
-
-    Args:
-        d_model:       model dimension (same as emb_dim).
-        index_n_heads: number of lightweight index heads (H_I in the paper).
-        index_head_dim: dimension of each index head.
+    特点：
+        1. 多个 Index Query Head，共享一组 Index Key。
+        2. 每个 Query 学习不同的 Head 权重。
+        3. 使用 ReLU 而非 Softmax 处理各 Head 的点积分数。
+        4. 根据聚合分数选择 Top-K Token，不直接计算 Attention 输出。
     """
 
     def __init__(self, d_model: int, index_n_heads: int, index_head_dim: int):
@@ -58,71 +55,76 @@ class LightningIndexer(nn.Module):
         self.index_n_heads = index_n_heads
         self.index_head_dim = index_head_dim
 
-        # Project input to indexer query vectors: (d_model -> index_n_heads * index_head_dim)
+        # Query 投影：(D_model) -> (H_I * D_I)，每个 Token 生成 H_I 个 Query
         self.W_q_index = nn.Linear(d_model, index_n_heads * index_head_dim, bias=False)
-        # Project input to shared key vectors: (d_model -> index_head_dim)
+        # Key 投影：(D_model) -> (D_I)，所有 Index Head 共享 Key
         self.W_k_index = nn.Linear(d_model, index_head_dim, bias=False)
-        # Learn a per-head weight scalar: (d_model -> index_n_heads), as in the V3.2 paper
+        # Head 权重：(D_model) -> (H_I)，为每个 Query 生成 H_I 个门控权重
         self.W_weights = nn.Linear(d_model, index_n_heads, bias=False)
 
-        self.scale = index_head_dim ** -0.5
+        self.scale = index_head_dim ** -0.5  # 1 / √D_I
 
     def forward(
         self,
-        x: torch.Tensor,         # (b, T, d_model)  current token(s)
-        x_ctx: torch.Tensor,     # (b, S, d_model)  all past + current tokens
+        x: torch.Tensor,          # (B, T, D_model)：当前 Query Token
+        x_ctx: torch.Tensor,      # (B, S, D_model)：所有候选 Token
         topk: int,
-        causal_mask: torch.Tensor | None = None,  # (T, S) float mask
+        causal_mask: torch.Tensor | None = None,  # (T, S)：未来位置为 -inf
     ) -> torch.Tensor:
-        """Return top-K token indices shape (b, T, topk)."""
         b, T, _ = x.shape
         _, S, _ = x_ctx.shape
 
-        # Indexer queries: (b, T, H_I, head_dim)
+        # 1. 生成 Index Query 和共享 Index Key
         q = self.W_q_index(x).view(b, T, self.index_n_heads, self.index_head_dim)
-        # Indexer keys: (b, S, head_dim)
-        k = self.W_k_index(x_ctx)  # (b, S, head_dim)
+        # q: (B, T, H_I, D_I)，每个 Query 对应 H_I 个索引头
 
-        # ReLU(q · k^T) for each head: (b, T, H_I, S)
-        # k: (b, S, head_dim) -> (b, 1, S, head_dim) for broadcast
-        raw = torch.einsum("bthd,bsd->bths", q, k) * self.scale  # (b, T, H_I, S)
-        raw = torch.relu(raw)
+        k = self.W_k_index(x_ctx)
+        # k: (B, S, D_I)，所有索引头共享同一组 Key
 
-        # Per-head learned gates: (b, T, H_I)
-        # Reference implementations use raw learned gates scaled by sqrt(H_I),
-        # not a probability distribution over index heads.
-        w = self.W_weights(x)  # (b, T, H_I)
-        w = w * (self.index_n_heads ** -0.5)
+        # 2. 计算各 Index Head 的 Query-Key 相似度
+        raw = torch.einsum("bthd,bsd->bths", q, k) * self.scale
+        # (B,T,H_I,D_I) × (B,S,D_I) -> (B,T,H_I,S)
+        # raw[b,t,j,s] = q[b,t,j] · k[b,s] / √D_I
 
-        # Weighted sum over heads -> index scores (b, T, S)
-        index_scores = torch.einsum("bth,bths->bts", w, raw)  # (b, T, S)
+        raw = torch.relu(raw)  # (B,T,H_I,S)，负相似度截断为 0
 
+        # 3. 计算每个 Query 的 Head 门控权重
+        w = self.W_weights(x) * (self.index_n_heads ** -0.5)
+        # w: (B,T,H_I)，每个 Query 对不同 Index Head 有不同权重
+        # 不使用 Softmax，权重可以为负数
+
+        # 4. 聚合所有 Index Head 的分数
+        index_scores = torch.einsum("bth,bths->bts", w, raw)
+        # (B,T,H_I) × (B,T,H_I,S) -> (B,T,S)
+        # index_scores[b,t,s] = Σ_j w[b,t,j] * raw[b,t,j,s]
+        # 每个 Query 对全部 S 个候选 Token 得到一个重要性评分
+
+        # 5. 因果掩码：禁止选择未来 Token
         if causal_mask is not None:
-            index_scores = index_scores + causal_mask  # broadcast over batch
+            index_scores = index_scores + causal_mask  # (B,T,S)
 
-        # Select top-K positions. topk is capped at available context length S.
+        # 6. Top-K：为每个 Query 选择得分最高的 K 个 Token
         k_val = min(topk, S)
-        topk_indices = index_scores.topk(k_val, dim=-1).indices  # (b, T, k)
+        topk_indices = index_scores.topk(k_val, dim=-1).indices
+        # (B,T,S) -> (B,T,K)，返回被选中 Token 的位置索引
+
         return topk_indices
 
 
+
 class MultiHeadAttentionWithDSA(nn.Module):
-    """Multi-head causal self-attention with DeepSeek Sparse Attention (DSA).
+    """
+    DSA 多头因果自注意力。
 
-    After computing full attention scores, the Lightning Indexer selects the
-    top-K most relevant past tokens for each query, and all other positions
-    are masked to -inf before softmax. This keeps the selected-token behavior
-    of DSA while using a dense attention matrix for clarity.
+    流程：
+        1. 标准 Q/K/V 投影
+        2. Lightning Indexer 计算 Token 重要性
+        3. Token Selector 选择 Top-K
+        4. 构造 Sparse Mask
+        5. 仅在选中位置执行 Attention Softmax
 
-    Args:
-        d_in:           input dimension.
-        d_out:          output dimension (must be divisible by num_heads).
-        dropout:        dropout probability.
-        num_heads:      number of standard attention heads.
-        qkv_bias:       whether to use bias in Q/K/V projections.
-        index_n_heads:  number of lightweight index heads (H_I).
-        index_head_dim: dimension per index head.
-        topk:           number of tokens each query attends to (k).
+    注意：这里仍计算完整 Attention 矩阵，是 DSA 的教学实现，
+    没有使用真正的稀疏 Attention Kernel。
     """
 
     def __init__(
@@ -144,22 +146,21 @@ class MultiHeadAttentionWithDSA(nn.Module):
         self.head_dim = d_out // num_heads
         self.topk = topk
 
+        # 标准 Attention 的 Q/K/V 投影
         self.W_query = nn.Linear(d_in, d_out, bias=qkv_bias)
         self.W_key = nn.Linear(d_in, d_out, bias=qkv_bias)
         self.W_value = nn.Linear(d_in, d_out, bias=qkv_bias)
         self.out_proj = nn.Linear(d_out, d_out)
         self.dropout = nn.Dropout(dropout)
 
+        # DSA 独立索引器：负责预测应该关注哪些 Token
         self.indexer = LightningIndexer(d_in, index_n_heads, index_head_dim)
 
-        ####################################################
-        # KV cache-related code
+        # KV Cache：缓存历史 Key、Value 和 Indexer 输入
         self.register_buffer("cache_k", None, persistent=False)
         self.register_buffer("cache_v", None, persistent=False)
-        # Keep raw input tokens for the indexer key projection
         self.register_buffer("cache_x", None, persistent=False)
         self.ptr_current_pos = 0
-        ####################################################
 
     def reset_cache(self):
         self.cache_k = None
@@ -168,28 +169,28 @@ class MultiHeadAttentionWithDSA(nn.Module):
         self.ptr_current_pos = 0
 
     def forward(self, x: torch.Tensor, use_cache: bool = False) -> torch.Tensor:
+        # x: (B,T,D_in)
         b, num_tokens, d_in = x.shape
 
-        queries = self.W_query(x)
-        keys_new = self.W_key(x)
-        values_new = self.W_value(x)
+        # 1. 标准 Q/K/V 投影
+        queries = self.W_query(x)  # (B,T,D_out)
+        keys_new = self.W_key(x)   # (B,T,D_out)
+        values_new = self.W_value(x)  # (B,T,D_out)
 
-        # Reshape to (b, T, num_heads, head_dim)
+        # 拆分 Attention Head：(B,T,D_out) -> (B,T,H,D)
         queries = queries.view(b, num_tokens, self.num_heads, self.head_dim)
         keys_new = keys_new.view(b, num_tokens, self.num_heads, self.head_dim)
         values_new = values_new.view(b, num_tokens, self.num_heads, self.head_dim)
 
-        ####################################################
-        # KV cache-related
+        # 2. KV Cache：拼接历史 Token
         if use_cache:
             if self.cache_k is None:
-                keys = keys_new
-                values = values_new
-                x_ctx = x
+                keys, values, x_ctx = keys_new, values_new, x
             else:
                 keys = torch.cat([self.cache_k, keys_new], dim=1)
                 values = torch.cat([self.cache_v, values_new], dim=1)
                 x_ctx = torch.cat([self.cache_x, x], dim=1)
+
             self.cache_k = keys
             self.cache_v = values
             self.cache_x = x_ctx
@@ -197,56 +198,107 @@ class MultiHeadAttentionWithDSA(nn.Module):
             k_start = 0
             self.ptr_current_pos += num_tokens
         else:
-            keys = keys_new
-            values = values_new
-            x_ctx = x
+            keys, values, x_ctx = keys_new, values_new, x
             q_start = 0
             k_start = 0
-        ####################################################
 
-        # Transpose: (b, T, num_heads, head_dim) -> (b, num_heads, T, head_dim)
-        queries_t = queries.transpose(1, 2)
-        keys_t = keys.transpose(1, 2)
-        values_t = values.transpose(1, 2)
+        # keys/values: (B,S,H,D)，x_ctx: (B,S,D_in)
+        # S=T（无 Cache）；S>=T（使用 Cache）
 
-        # Full scaled dot-product attention scores: (b, num_heads, T_q, T_k)
+        # 3. 调整维度以执行多头 Attention
+        queries_t = queries.transpose(1, 2)  # (B,H,T,D)
+        keys_t = keys.transpose(1, 2)        # (B,H,S,D)
+        values_t = values.transpose(1, 2)    # (B,H,S,D)
+
+        # 4. 计算标准 Attention Scores（尚未缩放）
         attn_scores = queries_t @ keys_t.transpose(2, 3)
+        # (B,H,T,D) @ (B,H,D,S) -> (B,H,T,S)
 
-        num_tokens_Q = queries_t.shape[-2]
-        num_tokens_K = keys_t.shape[-2]
+        num_tokens_Q = queries_t.shape[-2]  # T
+        num_tokens_K = keys_t.shape[-2]     # S
         device = x.device
 
-        # ---- Build causal mask (float, -inf for masked positions) ----
-        q_positions = torch.arange(q_start, q_start + num_tokens_Q, device=device, dtype=torch.long)
-        k_positions = torch.arange(k_start, k_start + num_tokens_K, device=device, dtype=torch.long)
-        causal_bool = q_positions.unsqueeze(-1) < k_positions.unsqueeze(0)  # (T_q, T_k)
-        causal_float = torch.zeros(num_tokens_Q, num_tokens_K, device=device, dtype=attn_scores.dtype)
-        causal_float.masked_fill_(causal_bool, float("-inf"))
+        # 5. 构造 Causal Mask：禁止 Query 访问未来 Token
+        q_positions = torch.arange(q_start, q_start + num_tokens_Q, device=device)
+        k_positions = torch.arange(k_start, k_start + num_tokens_K, device=device)
 
-        # ---- DSA: Lightning Indexer → sparse mask ----
-        # The indexer receives the current queries (x) and all context tokens (x_ctx).
-        # causal_float is passed so future tokens are excluded from index selection.
-        topk_indices = self.indexer(x, x_ctx, self.topk, causal_mask=causal_float)
-        # topk_indices: (b, T_q, k)
+        causal_bool = q_positions.unsqueeze(-1) < k_positions.unsqueeze(0)
+        # (T,1) 与 (1,S) 广播 -> (T,S)，未来位置为 True
 
-        # Build sparse mask: -inf everywhere, 0 at selected positions
-        sparse_mask = torch.full(
-            (b, num_tokens_Q, num_tokens_K), float("-inf"), device=device, dtype=attn_scores.dtype
+        causal_float = torch.zeros(
+            num_tokens_Q, num_tokens_K, device=device, dtype=attn_scores.dtype
         )
-        sparse_mask.scatter_(-1, topk_indices, 0.0)  # (b, T_q, T_k)
+        causal_float.masked_fill_(causal_bool, float("-inf"))
+        # (T,S)：合法位置为 0，未来位置为 -inf
 
-        # Combine causal mask and sparse mask, then broadcast over heads
-        combined_mask = causal_float.unsqueeze(0) + sparse_mask  # (b, T_q, T_k)
-        attn_scores = attn_scores + combined_mask.unsqueeze(1)  # (b, num_heads, T_q, T_k)
+        # ==========================================================
+        # DSA Step 1：Lightning Indexer 预测重要 Token
+        # ==========================================================
+        topk_indices = self.indexer(
+            x, x_ctx, self.topk, causal_mask=causal_float
+        )
+        # x: (B,T,D_in)，x_ctx: (B,S,D_in)
+        # Indexer 内部：
+        #   Index Query: (B,T,H_I,D_I)
+        #   Index Key:   (B,S,D_I)
+        #   Head Scores: (B,T,H_I,S)
+        #   Index Scores:(B,T,S)
+        #   Top-K:       (B,T,K)
+        # 输出每个 Query 最重要的 K 个 Token 索引
 
-        attn_weights = torch.softmax(attn_scores / self.head_dim ** 0.5, dim=-1)
+        # ==========================================================
+        # DSA Step 2：Token Selector 构造稀疏 Mask
+        # ==========================================================
+        sparse_mask = torch.full(
+            (b, num_tokens_Q, num_tokens_K),
+            float("-inf"),
+            device=device,
+            dtype=attn_scores.dtype
+        )
+        # sparse_mask: (B,T,S)，默认屏蔽所有 Token
+
+        sparse_mask.scatter_(-1, topk_indices, 0.0)
+        # (B,T,S)：Top-K 对应位置设为 0，其余位置保持 -inf
+        # 例如 Top-K=[1,3]：
+        # [-inf, 0, -inf, 0, -inf]
+        # 只有被选中的 Token 可以参与 Attention
+
+        # ==========================================================
+        # DSA Step 3：合并因果 Mask 和稀疏 Mask
+        # ==========================================================
+        combined_mask = causal_float.unsqueeze(0) + sparse_mask
+        # (1,T,S) + (B,T,S) -> (B,T,S)
+        # 同时满足：不能访问未来 Token + 只能访问 Top-K Token
+
+        attn_scores = attn_scores + combined_mask.unsqueeze(1)
+        # (B,H,T,S) + (B,1,T,S) -> (B,H,T,S)
+        # 所有标准 Attention Head 共享同一套 Top-K 选择结果
+
+        # ==========================================================
+        # DSA Step 4：仅在选中的 Token 上计算 Attention 权重
+        # ==========================================================
+        attn_weights = torch.softmax(
+            attn_scores / self.head_dim ** 0.5, dim=-1
+        )
+        # (B,H,T,S)
+        # 未选中位置：-inf -> Softmax 权重为 0
+        # 选中位置：正常参与 Softmax，权重归一化
+
         attn_weights = self.dropout(attn_weights)
 
-        # Shape: (b, num_heads, T_q, head_dim)
+        # 6. Attention 加权 Value
         context_vec = attn_weights @ values_t
-        # Transpose and reshape: (b, T_q, d_out)
-        context_vec = context_vec.transpose(1, 2).contiguous().view(b, num_tokens, self.d_out)
+        # (B,H,T,S) @ (B,H,S,D) -> (B,H,T,D)
+
+        context_vec = context_vec.transpose(1, 2).contiguous()
+        # (B,H,T,D) -> (B,T,H,D)
+
+        context_vec = context_vec.view(b, num_tokens, self.d_out)
+        # (B,T,H,D) -> (B,T,D_out)
+
         context_vec = self.out_proj(context_vec)
+        # (B,T,D_out) -> (B,T,D_out)
+
         return context_vec
 
 

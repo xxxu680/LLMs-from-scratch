@@ -21,43 +21,34 @@ class MultiHeadAttentionWithKVSharing(nn.Module):
     def __init__(self, d_in, d_out, dropout, num_heads, qkv_bias=False):
         super().__init__()
         assert d_out % num_heads == 0, "d_out must be divisible by num_heads"
-
         self.d_out = d_out
         self.num_heads = num_heads
-        self.head_dim = d_out // num_heads  # Reduce the projection dim to match desired output dim
-
+        self.head_dim = d_out // num_heads  # 每个注意力头的维度
         self.W_query = nn.Linear(d_in, d_out, bias=qkv_bias)
         self.W_key = nn.Linear(d_in, d_out, bias=qkv_bias)
         self.W_value = nn.Linear(d_in, d_out, bias=qkv_bias)
-        self.out_proj = nn.Linear(d_out, d_out)  # Linear layer to combine head outputs
+        self.out_proj = nn.Linear(d_out, d_out)  # 融合多头输出
         self.dropout = nn.Dropout(dropout)
-
-        ####################################################
-        # KV cache-related code
+        # KV Cache：缓存历史 K、V，不保存到 state_dict
         self.register_buffer("cache_k", None, persistent=False)
         self.register_buffer("cache_v", None, persistent=False)
-        self.ptr_current_pos = 0
-        ####################################################
+        self.ptr_current_pos = 0  # 当前 Query 的起始位置
 
     def forward(self, x, use_cache=False, shared_kv=None):
         b, num_tokens, d_in = x.shape
-
+        # 计算 Q 并拆分多头：(b, T, d_out) -> (b, T, H, D)
         queries = self.W_query(x)
-
-        # We implicitly split the matrix by adding a `num_heads` dimension
-        # Unroll last dim: (b, num_tokens, d_out) -> (b, num_tokens, num_heads, head_dim)
         queries = queries.view(b, num_tokens, self.num_heads, self.head_dim)
 
-        ####################################################
-        # KV cache-related
         if shared_kv is None:
-            keys_new = self.W_key(x)  # Shape: (b, num_tokens, d_out)
+            # 无共享 KV 时，当前层自行计算 K、V
+            keys_new = self.W_key(x)
             values_new = self.W_value(x)
-
             keys_new = keys_new.view(b, num_tokens, self.num_heads, self.head_dim)
             values_new = values_new.view(b, num_tokens, self.num_heads, self.head_dim)
 
             if use_cache:
+                # 将新 K、V 追加到历史缓存，避免重复计算
                 if self.cache_k is None:
                     self.cache_k, self.cache_v = keys_new, values_new
                 else:
@@ -68,27 +59,26 @@ class MultiHeadAttentionWithKVSharing(nn.Module):
                 keys, values = keys_new, values_new
                 if self.cache_k is not None or self.cache_v is not None:
                     self.reset_cache()
-
-            new_shared_kv = (keys, values)
+            new_shared_kv = (keys, values)  # 返回 KV 供其他层共享
         else:
+            # 直接复用其他层的 KV，不再计算 W_key、W_value
             keys, values = shared_kv
             new_shared_kv = None
-        ####################################################
 
-        # Transpose: (b, num_tokens, num_heads, head_dim) -> (b, num_heads, num_tokens, head_dim)
+        # 调整维度：(b, T, H, D) -> (b, H, T, D)
         keys = keys.transpose(1, 2)
         queries = queries.transpose(1, 2)
         values = values.transpose(1, 2)
 
-        # Compute scaled dot-product attention (aka self-attention) with a causal mask
-        attn_scores = queries @ keys.transpose(2, 3)  # Dot product for each head
+        # 计算注意力分数 QK^T
+        attn_scores = queries @ keys.transpose(2, 3)
 
-        ####################################################
-        # causal mask
+        # 构造因果掩码，禁止关注未来 token
         num_tokens_Q = queries.shape[-2]
         num_tokens_K = keys.shape[-2]
         device = queries.device
         if use_cache:
+            # 使用绝对位置，确保增量解码时掩码正确
             q_positions = torch.arange(
                 self.ptr_current_pos,
                 self.ptr_current_pos + num_tokens_Q,
@@ -101,25 +91,23 @@ class MultiHeadAttentionWithKVSharing(nn.Module):
             self.ptr_current_pos = 0
         k_positions = torch.arange(num_tokens_K, device=device, dtype=torch.long)
         mask_bool = q_positions.unsqueeze(-1) < k_positions.unsqueeze(0)
-
-        # Use the mask to fill attention scores
         attn_scores.masked_fill_(mask_bool, -torch.inf)
 
+        # 缩放点积注意力：softmax(QK^T / sqrt(D)) V
         attn_weights = torch.softmax(attn_scores / keys.shape[-1]**0.5, dim=-1)
         attn_weights = self.dropout(attn_weights)
-
-        # Shape: (b, num_tokens, num_heads, head_dim)
         context_vec = (attn_weights @ values).transpose(1, 2)
 
-        # Combine heads, where self.d_out = self.num_heads * self.head_dim
+        # 合并多头并进行输出投影
         context_vec = context_vec.contiguous().view(b, num_tokens, self.d_out)
-        context_vec = self.out_proj(context_vec)  # optional projection
-
+        context_vec = self.out_proj(context_vec)
         return context_vec, new_shared_kv
 
     def reset_cache(self):
+        # 清空 KV Cache 和位置指针
         self.cache_k, self.cache_v = None, None
         self.ptr_current_pos = 0
+
 
 
 #####################################
